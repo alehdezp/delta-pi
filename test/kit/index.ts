@@ -72,9 +72,25 @@ export async function startDelta(
     FAKE_DELTA_STATE: w.state,
     PI_OFFLINE: '1',
     DELTA_PI_PARENT: undefined,
+    PI_SUBAGENT_ID: undefined,
+    PI_SUBAGENT_NAME: undefined,
     ...options.env,
   }
   const programs = new Map<string, FakeProgram>()
+  // Default CLI discovery to the kit's fake `delta` as an installed binary so tests are isolated from
+  // any real Delta.app or git-delta on the host machine and skip PATH probing unless overridden.
+  programs.set('sh', (argv) => {
+    const script = argv[2] ?? ''
+    if (argv[1] !== '-c' || !script.includes('Delta.app/Contents/MacOS/delta') || script.includes('install.sh'))
+      return undefined
+    return {
+      stdout: `installed ${join(FAKE_BIN, 'delta')}\n`,
+      stderr: '',
+      exitCode: 0,
+      isStdoutTruncated: false,
+      isStderrTruncated: false,
+    }
+  })
   const processes = kitProcesses(() => env, programs)
   const stderr: string[] = []
   const copied: string[] = []

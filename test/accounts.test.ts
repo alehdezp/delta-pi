@@ -53,7 +53,7 @@ function updateHost(answers: { check?: string; update?: { stdout: string; stderr
   const host: UpdateHost = {
     run: async (argv, init) => {
       runs.push({ argv, env: init?.env })
-      if (argv[0] === 'sh') return ran('/usr/bin/delta\n')
+      if (argv[0] === 'sh') return ran('installed /usr/bin/delta\n')
       return ran(answers.check ?? update('up_to_date'))
     },
     spawn: (init) => {

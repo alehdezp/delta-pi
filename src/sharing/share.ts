@@ -30,7 +30,8 @@ import {
 } from '../cli/delta-cli.ts'
 import { DeltaCommandError, validateThreadFrontier } from '../cli/thread-commands.ts'
 import { clearProgress, finishProgress, setProgress, threadOrganization } from '../band/band.ts'
-import { messageUpdates, toolCallsOf } from '../recording/content.ts'
+import { messageUpdates, omittedToolCallsOf, toolCallsOf } from '../recording/content.ts'
+import { isSecretFilename } from '../recording/redact.ts'
 import {
   drain,
   flushUnsaved,
@@ -126,9 +127,12 @@ async function share(host: Host, request: ShareRequest): Promise<ShareOutcome> {
       `a pi message could not be saved locally (${runtime.captureFailure ?? binding.captureFailure}); sharing is paused to avoid an incomplete transcript`,
     )
   // A repository Delta can't identify fails at the attach, after everything else; say so before asking.
-  const unidentified = remoteRefusal(await gitRemotes(host, await checkoutRoot(host)), '/delta-share')
+  const initialRoot = await checkoutRoot(host)
+  const unidentified = remoteRefusal(await gitRemotes(host, initialRoot), '/delta-share')
   if (unidentified) throw new ShareRefusalError(unidentified)
-  // Refuse a CLI this extension cannot record against before its snapshot fills the local outbox.
+  // Refuse sharing before upload if Git tracks gitignored secret filenames that Delta would import.
+  const trackedSecrets = await trackedIgnoredSecrets(host, initialRoot)
+  if (trackedSecrets.length) throw new ShareRefusalError(trackedSecretsRefusal(trackedSecrets))
   await resolveCli(host, (text) => setProgress(host, text, 'active'))
   await assertShareSession(host, request)
   await requireContract(host, session)
@@ -166,17 +170,23 @@ async function share(host: Host, request: ShareRequest): Promise<ShareOutcome> {
       let state = await load(host, session)
       await assertShareSession(host, request)
       const inputs = new Map<string, unknown>()
-      const translation = { ...translationFor(host, state), root, inputs, priorFiles: undefined }
+      const omitted = new Set<string>(runtime.omittedToolCalls)
+      const translation = { ...translationFor(host, state), root, inputs, omitted, priorFiles: undefined }
       for (const [index, message] of snapshot.entries()) {
         for (const [id, input] of toolCallsOf(message)) inputs.set(id, input)
+        for (const id of omittedToolCallsOf(message)) omitted.add(id)
         for (const update of messageUpdates(message, `snapshot:${index}`, translation))
           state = await stageRecord(host, state, { update })
       }
+      const recordedEntryIds = [...new Set([...(state.recordedEntryIds ?? []), ...runtime.recordedEntryIds])]
       // Commit the complete immutable plan and its pending receipts together. Until this succeeds,
       // neither a retry nor a CLI invocation can see a partial import.
-      await save(host, { ...state, snapshot: true })
+      await save(host, {
+        ...state,
+        snapshot: true,
+        ...(recordedEntryIds.length ? { recordedEntryIds } : {}),
+      })
     })
-    runtime.binding = await serial(() => load(host, session))
     await recordTitle(host, session)
   }
   // Reattachment is the explicit recovery: it lifts every pause but the watcher's, which going live lifts.
@@ -347,10 +357,30 @@ export async function gitRemotes(host: Host, root: string): Promise<string[] | u
     .filter(Boolean)
 }
 
+/**
+ * Git-tracked files that match `.gitignore` and have secret filenames (`.env*`, `*.pem`, `*.key`,
+ * `*credentials*.json`, `auth.json`). Delta imports every tracked file even when gitignored.
+ */
+export async function trackedIgnoredSecrets(host: Host, root: string): Promise<string[]> {
+  const result = await host.process
+    .run(['git', 'ls-files', '--cached', '--ignored', '--exclude-standard'], { cwd: root })
+    .catch(() => undefined)
+  if (!result || result.exitCode !== 0 || result.isStdoutTruncated) return []
+  return result.stdout
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((file) => file.length > 0 && isSecretFilename(file))
+}
+
+function trackedSecretsRefusal(paths: readonly string[]): string {
+  const shown = paths.slice(0, 5).join(', ')
+  const extra = paths.length > 5 ? ` (+${paths.length - 5} more)` : ''
+  return `this Git repository tracks gitignored secret file(s) (${shown}${extra}), which Delta would upload to the shared thread. Untrack them with \`git rm --cached\` before running /delta-share`
+}
+
 function joinedCheckoutRefusal(root: string, joined: Binding): string {
   return `${root} is a worktree of the Delta thread ${joined.url ?? joined.thread}, mounted when a pi session joined it. Sharing it would publish the same files as a separate thread; run /delta-join ${joined.locator ?? joined.thread} to record this conversation in that thread instead`
 }
-
 /**
  * Start a share: it is in progress from now, and runs on the clock so `/delta share` returns at once.
  * The band reports its progress, and once the share succeeds it keeps the link on hand.

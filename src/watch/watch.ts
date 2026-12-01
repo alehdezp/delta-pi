@@ -20,6 +20,7 @@ import {
   serial,
   sessions,
   stateFor,
+  syncSessionEnv,
 } from '../core/session-state.ts'
 import { errorText } from '../core/text.ts'
 import { reconnectDelay } from '../cli/command-outcomes.ts'
@@ -627,11 +628,22 @@ function observeRemote(host: Host, session: string, event: WatchEvent) {
   } else if (event.type === 'presence') {
     // A live presence report supersedes a finished operation's notice.
     clearDoneNotice()
+    const syncPeers = () => {
+      const runtime = sessions.get(session)
+      if (runtime) {
+        runtime.collaboratorsActive = presence.hasActivePeers()
+        if (activation.session === session) syncSessionEnv(host, runtime.binding, runtime.collaboratorsActive)
+      }
+    }
     presence.update(
       event.users,
       (milliseconds, action) => host.clock.after(milliseconds, action),
-      () => host.ui.invalidate(),
+      () => {
+        syncPeers()
+        host.ui.invalidate()
+      },
     )
+    syncPeers()
     host.ui.invalidate()
   } else if (event.type === 'children' || event.type === 'child' || event.type === 'child.remove') {
     if (event.type === 'children') {

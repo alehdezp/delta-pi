@@ -5,6 +5,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, expect, test } from 'vitest'
 import { type Kit, startDelta } from '../kit/index.ts'
+import { FAKE_BIN } from '../world.ts'
 
 let kits: Kit[] = []
 afterEach(async () => {
@@ -277,10 +278,16 @@ test('ending during watch CLI resolution never spawns the obsolete command', asy
   const held = new Promise<void>((resolve) => (release = resolve))
   let resolving = false
   again.programs.set('sh', async (argv) => {
-    if (argv[1] !== '-c' || !argv[2]?.includes('command -v delta')) return undefined
+    if (argv[1] !== '-c' || !argv[2]?.includes('Delta.app/Contents/MacOS/delta')) return undefined
     resolving = true
     await held
-    return undefined
+    return {
+      stdout: `installed ${join(FAKE_BIN, 'delta')}\n`,
+      stderr: '',
+      exitCode: 0,
+      isStdoutTruncated: false,
+      isStderrTruncated: false,
+    }
   })
   const starting = again.pi.start()
   await again.until(() => resolving, 'the CLI to be resolved')

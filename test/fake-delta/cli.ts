@@ -429,6 +429,9 @@ async function run(args: string[], io: FakeIo): Promise<void> {
       rmSync(join(root, 'refuse-appends'), { force: true })
       out({ operation: 'discarded', thread_id: rest[0] })
       break
+    case 'thread capture':
+      out({ operation: 'capture', status: 'ok' })
+      break
     case 'org list':
       if (!json) {
         io.write('stdout', '* org-1  Zed\n')

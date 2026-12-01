@@ -38,6 +38,8 @@ import {
   markEnded,
   resetRuntime,
   stateFor,
+  syncSessionEnv,
+  withdrawSessionEnv,
 } from './src/core/session-state.ts'
 import { writeExclusive } from './src/core/files.ts'
 import { fileStore } from './src/core/store.ts'
@@ -47,6 +49,8 @@ import { BandWidget, bandText, clearProgress } from './src/band/band.ts'
 import { type Note, renderNote, renderRemote } from './src/band/renderers.ts'
 import { REMOTE_MESSAGE } from './src/recording/content.ts'
 import {
+  beginEditCapture,
+  clearEditCaptures,
   completeTurn,
   deliverWithin,
   flushUnsaved,
@@ -54,6 +58,7 @@ import {
   recordFromNow,
   rememberPriorFile,
   startTurn,
+  stopEditCapture,
   turnStopReason,
   usePatchBuilder,
 } from './src/recording/delivery.ts'
@@ -88,7 +93,6 @@ import {
 } from './src/subagents/subagents.ts'
 import { THREAD_TOOL } from './src/subagents/delta-threads.ts'
 import {
-  canRunThreads,
   endThreadRuns,
   forgetThreadNotes,
   messageThread,
@@ -215,7 +219,7 @@ export function createDelta(pi: ExtensionAPI, platform: Platform) {
           entry.type === 'message' ? [entry.message] : [],
         ),
       committed: () =>
-        (context?.sessionManager.getEntries() ?? []).flatMap((entry) =>
+        (context?.sessionManager.getBranch() ?? []).flatMap((entry) =>
           entry.type === 'message' ? [{ id: entry.id, message: entry.message }] : [],
         ),
       holds: (details) => {
@@ -304,7 +308,7 @@ export function createDelta(pi: ExtensionAPI, platform: Platform) {
   )
   pi.registerEntryRenderer<Note>(NOTE_ENTRY, (entry, _options, theme) => renderNote(entry.data, theme))
 
-  // Offered only where it can run, which `before_agent_start` decides before each run.
+  // Registered once at startup (`defaultActive: false`) so `tooltap` manages visibility without mutating `tools[]` mid-session.
   pi.registerTool({
     name: THREAD_TOOL,
     label: 'Delta thread',
@@ -384,8 +388,11 @@ export function createDelta(pi: ExtensionAPI, platform: Platform) {
     })
   }
 
+  const disabled = () => host.env.get('DELTA_PI_DISABLE') === '1'
+
   pi.on('session_start', async (_event, ctx) => {
     context = ctx
+    if (disabled()) return
     const session = ctx.sessionManager.getSessionId()
     const warning = piVersionWarning(VERSION)
     if (warning) note(warning, 'warning')
@@ -415,6 +422,7 @@ export function createDelta(pi: ExtensionAPI, platform: Platform) {
   }
   pi.on('input', async (event, ctx) => {
     context = ctx
+    if (disabled()) return { action: 'continue' }
     try {
       const refusal = await admitPrompt(host, event.text, event.streamingBehavior !== undefined)
       if (refusal === undefined) return { action: 'continue' }
@@ -458,15 +466,13 @@ export function createDelta(pi: ExtensionAPI, platform: Platform) {
   pi.on('before_agent_start', async (_event, ctx) => {
     context = ctx
     const session = ctx.sessionManager.getSessionId()
-    const active = pi.getActiveTools()
-    const offered = canRunThreads(host, session)
-    if (offered !== active.includes(THREAD_TOOL))
-      pi.setActiveTools(offered ? [...active, THREAD_TOOL] : active.filter((name) => name !== THREAD_TOOL))
+    // Never call `pi.setActiveTools(...)` mid-session: mutating `tools[]` busts the provider KV prefix cache.
+    const runtime = stateFor(session)
+    syncSessionEnv(host, runtime.binding, runtime.collaboratorsActive)
     // A thread run by another session adds the thread's history its parent left for this run, which
     // pi places after the prompt; taking it also tells the parent this run is recorded.
     // A run Delta would not record, as when its CLI was refused, leaves the hand-off, which the parent
     // sees, and stops it before it works in the thread's worktrees.
-    const runtime = stateFor(session)
     if (!runtime.binding?.child?.adopted || verifiedContract(session) === undefined || runtime.captureFailure) return
     const handoff = await takeHandoff(host, session)
     if (!handoff?.note) return
@@ -475,8 +481,9 @@ export function createDelta(pi: ExtensionAPI, platform: Platform) {
     }
   })
 
-  /** How many messages the session held when the run in progress started. */
+  /** How many messages (and which entry IDs) the session held when the run in progress started. */
   let runStart = 0
+  let runStartIds = new Set<string>()
   /** A stopping subagent waits for its aborted run to settle. */
   const settled: (() => void)[] = []
   pi.on('agent_start', async (_event, ctx) => {
@@ -484,13 +491,13 @@ export function createDelta(pi: ExtensionAPI, platform: Platform) {
     // Shell commands run between turns belong before the turn that starts now.
     await recordCommitted(host)
     await recordUnderParent(host, ctx.sessionManager.getSessionId(), runStart)
-    runStart = host.session.committed().length
+    const committed = host.session.committed()
+    runStart = committed.length
+    runStartIds = new Set(committed.map(({ id }) => id))
     await startTurn(host)
     // The band's update notice gives way while the run goes on.
     host.ui.invalidate()
   })
-
-  // A subagent whose parent is shared while it runs records from its next turn's end.
   pi.on('turn_end', async (_event, ctx) => {
     context = ctx
     await recordUnderParent(host, ctx.sessionManager.getSessionId(), runStart)
@@ -498,9 +505,18 @@ export function createDelta(pi: ExtensionAPI, platform: Platform) {
 
   pi.on('tool_call', async (event, ctx) => {
     context = ctx
+    if (disabled()) return
     // A call another tool made has no result in the transcript, so its record would never be released.
-    if ((event.toolName === 'write' || event.toolName === 'edit') && event.parentToolCallId === undefined)
-      await rememberPriorFile(host, event.toolCallId, event.input, event.toolName)
+    if (event.parentToolCallId === undefined) {
+      beginEditCapture(host, event.toolCallId, event.toolName)
+      if (event.toolName === 'write' || event.toolName === 'edit')
+        await rememberPriorFile(host, event.toolCallId, event.input, event.toolName)
+    }
+  })
+
+  pi.on('tool_execution_end', async (event, ctx) => {
+    context = ctx
+    stopEditCapture(event.toolCallId)
   })
 
   pi.on('agent_settled', async (event, ctx) => {
@@ -511,8 +527,7 @@ export function createDelta(pi: ExtensionAPI, platform: Platform) {
     // Why the run's last reply ended, as pi committed it, after every extension's message_end.
     const reply = host.session
       .committed()
-      .slice(runStart)
-      .findLast(({ message }) => message.role === 'assistant')?.message
+      .findLast(({ id, message }) => !runStartIds.has(id) && message.role === 'assistant')?.message
     const stop = turnStopReason(event.aborted, reply?.role === 'assistant' ? reply.stopReason : undefined)
     await completeTurn(host, stop)
     host.ui.invalidate()
@@ -533,6 +548,7 @@ export function createDelta(pi: ExtensionAPI, platform: Platform) {
       await Promise.race([settling, host.clock.sleep(SUBAGENT_SETTLE_MS).catch(() => {})])
       if (stateFor(session).currentTurnId !== undefined) await completeTurn(host, 'cancelled')
     }
+    clearEditCaptures()
     await recordCommitted(host)
     stopPluginUpdates()
     stopChildTurn()
@@ -546,8 +562,15 @@ export function createDelta(pi: ExtensionAPI, platform: Platform) {
     forgetThreadNotes(session)
     // Records still queued get a bounded chance to reach Delta before pi switches or exits, once an
     // automatic activation still connecting the session has finished; the outbox keeps whatever is
-    // left for the session's next activation.
-    if (activation.session === session) {
+    // left for the session's next activation. Non-interactive runs with nothing queued never stall.
+    const shutdownRuntime = stateFor(session)
+    const hasPendingOrActive =
+      child ||
+      ctx.hasUI ||
+      !!shutdownRuntime.binding?.thread ||
+      !!shutdownRuntime.binding?.pending.length ||
+      !!shutdownRuntime.binding?.snapshot
+    if (activation.session === session && hasPendingOrActive) {
       await settleActivation(host, session, child ? SUBAGENT_ACTIVATION_MS : 10_000)
       // Records a failed write kept in memory go to the outbox first; this runtime ends with the session.
       await flushUnsaved(host, session).catch((error: unknown) =>
@@ -558,6 +581,7 @@ export function createDelta(pi: ExtensionAPI, platform: Platform) {
     await forgetSessionStart(host, session)
     cancelRequestsOf(session, event.targetSessionFile)
     withdrawParent(host)
+    withdrawSessionEnv(host)
     const runtime = stateFor(session)
     const binding = runtime.binding
     endActivationOf(session)

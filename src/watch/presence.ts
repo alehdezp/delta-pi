@@ -40,6 +40,10 @@ export class PresenceTracker {
     }))
   }
 
+  /** Whether any remote collaborator is currently connected or within departure grace. */
+  hasActivePeers(): boolean {
+    return (this.current?.size ?? 0) > 0 || (this.announced?.size ?? 0) > 0
+  }
   reset() {
     this.current = undefined
     this.announced = undefined

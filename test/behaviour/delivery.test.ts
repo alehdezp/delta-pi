@@ -111,7 +111,7 @@ test('a failure that lands after its session ended is neither retried nor shown'
 test('a CLI newer than this extension asks the person to update the extension', async () => {
   delta = await startDelta({ answers: [NOT_NOW] })
   await delta.until(() => delta!.pi.dialogs.length === 1, 'the setup offer')
-  delta.world.contract(9, 10)
+  delta.world.contract(12, 13)
   await delta.pi.command('delta', 'share')
   await delta.until(
     () => delta!.pi.noticeTexts().some((text) => text.includes('Update the Delta extension for pi')),

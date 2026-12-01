@@ -49,7 +49,7 @@ test('a resumed session refuses to participate against an incompatible contract'
   const watched = watches(delta)
   const appended = appends(delta)
   // A resumed session checks again; a Delta that now speaks only a newer contract blocks it.
-  delta.world.contract(9, 10)
+  delta.world.contract(12, 13)
   await delta.pi.start('resume')
   await delta.until(() => delta!.pi.noticeTexts().some((text) => text.includes(NEWER)), 'the refusal')
   await delta.settle()
@@ -76,7 +76,7 @@ test('an interrupted share negotiates the contract before recovering its outbox'
     snapshot: false,
   })
   // An incompatible CLI is refused before anything is appended.
-  delta.world.contract(9, 10)
+  delta.world.contract(12, 13)
   let from = delta.commands().length
   await delta.pi.start('resume')
   await delta.until(() => delta!.pi.noticeTexts().some((text) => text.includes(NEWER)), 'the refusal')

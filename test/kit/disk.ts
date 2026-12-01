@@ -145,21 +145,35 @@ async function counted<T>(operation: () => Promise<T>): Promise<T> {
 
 /** files.ts's functions, `real`, each checking the test's faults first. */
 export function faultyFiles(real: typeof Files): typeof Files {
-  const files: typeof Files = {
-    exists: async (path) => (await check('read', path), contentOf(path) !== undefined || real.exists(path)),
-    readText: async (path) => (await check('read', path), contentOf(path) ?? real.readText(path)),
-    readIfExists: async (path) => (await check('read', path), contentOf(path) ?? real.readIfExists(path)),
-    writePrivate: async (path, text) => (await check('write', path, text), real.writePrivate(path, text)),
-    writeExclusive: async (path, text) => (await check('write', path, text), real.writeExclusive(path, text)),
-    writeShared: async (path, text) => (await check('write', path, text), real.writeShared(path, text)),
-    list: async (path) => (await check('list', path), real.list(path)),
-    size: async (path) => (await check('read', path), real.size(path)),
-    remove: async (path) => (await check('remove', path), real.remove(path)),
+  const asyncFiles = {
+    exists: async (path: string) => (await check('read', path), contentOf(path) !== undefined || real.exists(path)),
+    readText: async (path: string) => (await check('read', path), contentOf(path) ?? real.readText(path)),
+    readIfExists: async (path: string) => (await check('read', path), contentOf(path) ?? real.readIfExists(path)),
+    writePrivate: async (path: string, text: string) => (
+      await check('write', path, text),
+      real.writePrivate(path, text)
+    ),
+    writeExclusive: async (path: string, text: string) => (
+      await check('write', path, text),
+      real.writeExclusive(path, text)
+    ),
+    writeShared: async (path: string, text: string) => (await check('write', path, text), real.writeShared(path, text)),
+    list: async (path: string) => (await check('list', path), real.list(path)),
+    size: async (path: string) => (await check('read', path), real.size(path)),
+    remove: async (path: string) => (await check('remove', path), real.remove(path)),
   }
-  return Object.fromEntries(
-    Object.entries(files).map(([name, operation]) => [
+  const wrapped = Object.fromEntries(
+    Object.entries(asyncFiles).map(([name, operation]) => [
       name,
       (...args: unknown[]) => counted(() => (operation as (...args: unknown[]) => Promise<unknown>)(...args)),
     ]),
-  ) as typeof Files
+  )
+  return {
+    ...wrapped,
+    readIfExistsSync: real.readIfExistsSync,
+    writePrivateSync: real.writePrivateSync,
+    removeSync: real.removeSync,
+    canonicalPathSync: real.canonicalPathSync,
+    gitCommonDirSync: real.gitCommonDirSync,
+  } as typeof Files
 }

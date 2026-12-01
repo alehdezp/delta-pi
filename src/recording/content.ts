@@ -9,7 +9,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isJsonObject, type JsonObject, jsonText } from '../core/json.ts'
-
+import { stripAcpTags } from './redact.ts'
 type RecordValue = Record<string, unknown>
 export type Update = RecordValue & { sessionUpdate: string }
 
@@ -28,7 +28,8 @@ export type RecordedMessage =
 
 /** The custom message type this extension adds remote thread activity to the model's context under. */
 export const REMOTE_MESSAGE = 'delta'
-
+/** Context-proxy meta-tools (billion-context) omitted from Delta transcripts. */
+export const OMITTED_TOOLS: ReadonlySet<string> = new Set(['compress', 'decompress', 'search_context', 'acp_status'])
 /**
  * The part of a pi message Delta records, or undefined for a message that is not conversation. A
  * shell command the person ran with `!` is recorded as their own message; one run with `!!`, which
@@ -108,16 +109,16 @@ function base64(value: unknown): value is string {
 
 /** Content blocks as ACP content: text and images as they are, anything else visible as JSON text. */
 function blocks(value: unknown): RecordValue[] {
-  if (typeof value === 'string') return [{ type: 'text', text: value }]
+  if (typeof value === 'string') return [{ type: 'text', text: stripAcpTags(value) }]
   if (!Array.isArray(value)) return value == null ? [] : blocks([value])
   return value.map((item) => {
     const block = object(item)
-    if (!block) return { type: 'text', text: jsonText(item) }
-    if (block.type === 'text' && typeof block.text === 'string') return { type: 'text', text: block.text }
+    if (!block) return { type: 'text', text: stripAcpTags(jsonText(item)) }
+    if (block.type === 'text' && typeof block.text === 'string') return { type: 'text', text: stripAcpTags(block.text) }
     if (block.type === 'image' && base64(block.data) && typeof block.mimeType === 'string')
       return { type: 'image', data: block.data, mimeType: block.mimeType }
     // Unknown content remains visible and recoverable rather than silently disappearing.
-    return { type: 'text', text: jsonText(block) }
+    return { type: 'text', text: stripAcpTags(jsonText(block)) }
   })
 }
 
@@ -149,6 +150,24 @@ export function absolutePath(path: string, cwd: string): string {
 /** What a write tool call found before it ran: whether the file existed, and its text when it was small. */
 export type PriorFile = { existed: boolean; text?: string }
 
+/**
+ * Extract target file paths from a jeito `edit` program (`[path#HASH]` section headers) in order,
+ * deduplicated. Returns an empty list for stock pi `{ path }` inputs or malformed strings.
+ */
+export function extractJeitoEditPaths(input: unknown): string[] {
+  const value = object(input)
+  if (!value || typeof value.input !== 'string') return []
+  const seen = new Set<string>()
+  const paths: string[] = []
+  for (const match of value.input.matchAll(/^\[([^\]\r\n#]+)#([0-9A-Fa-f]{4,64})\]\s*$/gm)) {
+    const raw = match[1]?.trim()
+    if (!raw || /[\r\n]/.test(raw) || seen.has(raw)) continue
+    seen.add(raw)
+    paths.push(raw)
+  }
+  return paths
+}
+
 /** The context translation needs: where paths are shown from, which calls stay out, and edit inputs. */
 export type Translation = {
   /** Paths inside it are shown relative to it. */
@@ -161,6 +180,10 @@ export type Translation = {
   inputs?: ReadonlyMap<string, unknown>
   /** The file each write call replaced, by its id. */
   priorFiles?: ReadonlyMap<string, PriorFile>
+  /** Pre-edit contents for multi-file jeito edit calls, keyed by toolCallId -> absolute path. */
+  priorMultiFiles?: ReadonlyMap<string, ReadonlyMap<string, PriorFile>>
+  /** Post-edit contents for multi-file jeito edit calls, keyed by toolCallId -> absolute path. */
+  afterFiles?: ReadonlyMap<string, ReadonlyMap<string, string>>
   /** Builds a unified patch between two texts, as pi's own edit tool does. */
   patch?: (path: string, before: string, after: string) => string
 }
@@ -171,8 +194,39 @@ function hunks(patch: string): string | undefined {
   return start < 0 ? undefined : patch.slice(start).replace(/\n?$/, '\n')
 }
 
-function gitPatch(shown: string, operation: 'add' | 'modify', body: string): string {
+function gitPatch(shown: string, operation: 'add' | 'modify' | 'delete', body: string): string {
+  if (operation === 'delete')
+    return `diff --git a/${shown} b/${shown}\ndeleted file mode 100644\n--- a/${shown}\n+++ /dev/null\n${body}`
   return `diff --git a/${shown} b/${shown}\n${operation === 'add' ? 'new file mode 100644\n' : ''}--- ${operation === 'add' ? '/dev/null' : `a/${shown}`}\n+++ b/${shown}\n${body}`
+}
+
+type JeitoEditedFile = { path: string; operation: 'add' | 'modify' | 'delete'; patch?: string }
+
+function jeitoEditedFiles(input: unknown, details: unknown): JeitoEditedFile[] {
+  const detailFiles = object(details)?.files
+  if (Array.isArray(detailFiles) && detailFiles.length > 0) {
+    const landed: JeitoEditedFile[] = []
+    for (const item of detailFiles) {
+      const entry = object(item)
+      if (!entry || typeof entry.path !== 'string' || !entry.path || /[\r\n]/.test(entry.path)) continue
+      const status = typeof entry.status === 'string' ? entry.status : undefined
+      const effect = typeof entry.effect === 'string' ? entry.effect : undefined
+      if (status !== undefined && status !== 'landed' && status !== 'ok' && effect !== 'landed') continue
+      const op =
+        entry.operation === 'delete'
+          ? 'delete'
+          : entry.operation === 'create' || entry.operation === 'add'
+            ? 'add'
+            : 'modify'
+      landed.push({
+        path: entry.path,
+        operation: op,
+        ...(typeof entry.patch === 'string' ? { patch: entry.patch } : {}),
+      })
+    }
+    if (landed.length > 0) return landed
+  }
+  return extractJeitoEditPaths(input).map((path) => ({ path, operation: 'modify' as const }))
 }
 
 /** An edit or write tool's change as an ACP diff, with a git patch when its hunks are known. */
@@ -184,9 +238,45 @@ function editDiff(
   translation: Translation,
 ): RecordValue[] {
   if (name !== 'edit' && name !== 'write') return []
-  const raw = object(input)?.path
-  if (typeof raw !== 'string' || !raw || /[\r\n]/.test(raw)) return []
-  const path = absolutePath(raw, translation.cwd ?? '/')
+  const inputObj = object(input)
+  const effectiveCwd =
+    typeof inputObj?.cwd === 'string' && inputObj.cwd
+      ? absolutePath(inputObj.cwd, translation.cwd ?? '/')
+      : (translation.cwd ?? '/')
+  const raw = inputObj?.path
+  if (typeof raw !== 'string' || !raw || /[\r\n]/.test(raw)) {
+    if (name !== 'edit') return []
+    const files = jeitoEditedFiles(input, details)
+    if (files.length === 0) return []
+    const priorMap = translation.priorMultiFiles?.get(toolCallId)
+    const afterMap = translation.afterFiles?.get(toolCallId)
+    return files.map((file) => {
+      const path = absolutePath(file.path, effectiveCwd)
+      const shown = relativePath(path, translation.root) ?? path.slice(1)
+      const change = { operation: file.operation, path }
+      const explicitBody = file.patch ? hunks(file.patch) : undefined
+      if (explicitBody)
+        return {
+          type: 'diff',
+          changes: [change],
+          patch: { format: 'git_patch', text: gitPatch(shown, file.operation, explicitBody) },
+        }
+      const prior = priorMap?.get(path)
+      const after = file.operation === 'delete' ? '' : afterMap?.get(path)
+      const before = file.operation === 'add' ? '' : prior?.text
+      if (before !== undefined && after !== undefined && translation.patch) {
+        const body = hunks(translation.patch(shown, before, after))
+        if (body)
+          return {
+            type: 'diff',
+            changes: [change],
+            patch: { format: 'git_patch', text: gitPatch(shown, file.operation, body) },
+          }
+      }
+      return { type: 'diff', changes: [change] }
+    })
+  }
+  const path = absolutePath(raw, effectiveCwd)
   // ACP names changed files by absolute path; the patch headers stay relative to the checkout.
   const shown = relativePath(path, translation.root) ?? path.slice(1)
   if (name === 'edit') {
@@ -202,7 +292,7 @@ function editDiff(
   const prior = translation.priorFiles?.get(toolCallId)
   const operation = prior && !prior.existed ? 'add' : 'modify'
   const change = { operation, path }
-  const content = object(input)?.content
+  const content = inputObj?.content
   const before = operation === 'add' ? '' : prior?.text
   if (typeof content !== 'string' || before === undefined || !translation.patch)
     return [{ type: 'diff', changes: [change] }]
@@ -221,16 +311,27 @@ function editDiff(
 export function toolInfo(name: string, input: unknown, root?: string, cwd?: string): { title: string; kind: string } {
   const value = object(input) ?? {}
   const field = (key: string) => (typeof value[key] === 'string' && value[key] ? value[key] : undefined)
+  const effectiveCwd = (() => {
+    const inputCwd = field('cwd')
+    if (!inputCwd) return cwd
+    return cwd ? absolutePath(inputCwd, cwd) : inputCwd
+  })()
+  const displayPath = (given: string) => {
+    const full = effectiveCwd ? absolutePath(given, effectiveCwd) : given
+    return relativePath(full, root) ?? given
+  }
   const path = (key: string) => {
     const given = field(key)
-    if (!given) return
-    const full = cwd ? absolutePath(given, cwd) : given
-    return relativePath(full, root) ?? given
+    return given ? displayPath(given) : undefined
   }
   const info = (title: string, kind: string) => ({ title: title.replace(/\s+/g, ' ').trim(), kind })
   switch (name) {
     case 'bash':
       return info(field('command') ?? 'Terminal', 'execute')
+    case 'codemode': {
+      const interp = field('interpreter')
+      return info(interp ? `Codemode (${interp})` : 'Codemode', 'execute')
+    }
     case 'read': {
       const offset = typeof value.offset === 'number' && value.offset ? value.offset : undefined
       const limit = typeof value.limit === 'number' && value.limit > 0 ? value.limit : undefined
@@ -241,7 +342,15 @@ export function toolInfo(name: string, input: unknown, root?: string, cwd?: stri
     case 'edit': {
       const file = path('path')
       const verb = name === 'write' ? 'Write' : 'Edit'
-      return info(file ? `${verb} ${file}` : verb, 'edit')
+      if (file) return info(`${verb} ${file}`, 'edit')
+      if (name === 'edit') {
+        const jeitoPaths = extractJeitoEditPaths(input).map(displayPath)
+        if (jeitoPaths.length === 1) return info(`Edit ${jeitoPaths[0]!}`, 'edit')
+        if (jeitoPaths.length > 1) return info(`Edit ${jeitoPaths[0]!} (+${jeitoPaths.length - 1} more)`, 'edit')
+        const shadow = field('commitShadow')
+        if (shadow) return info(`Edit commit ${shadow}`, 'edit')
+      }
+      return info(verb, 'edit')
     }
     case 'find':
       return info(
@@ -259,6 +368,12 @@ export function toolInfo(name: string, input: unknown, root?: string, cwd?: stri
       if (path('path')) parts.push(path('path')!)
       return info(parts.join(' '), 'search')
     }
+    case 'refs':
+      return info(field('target') ? `Refs ${field('target')}` : 'Refs', 'search')
+    case 'docs_search':
+      return info(field('query') ? `Docs "${field('query')}"` : 'Docs', 'search')
+    case 'diff':
+      return info(field('view') ? `Diff ${field('view')}` : 'Diff', 'read')
     case 'ls':
       return info(`List ${path('path') ?? '.'}`, 'search')
     default:
@@ -273,7 +388,7 @@ export function toolInfo(name: string, input: unknown, root?: string, cwd?: stri
 export function messageUpdates(message: RecordedMessage, id: string, translation: Translation = {}): Update[] {
   const { root, cwd, omitted } = translation
   if (message.role === 'toolResult') {
-    if (omitted?.has(message.toolCallId)) return []
+    if (omitted?.has(message.toolCallId) || OMITTED_TOOLS.has(message.toolName)) return []
     const diff = message.isError
       ? []
       : editDiff(
@@ -309,8 +424,13 @@ export function messageUpdates(message: RecordedMessage, id: string, translation
     content = []
   }
   for (const [index, block] of message.content.entries()) {
-    if (block.type === 'text' && typeof block.text === 'string' && !block.text.trim()) continue
-    if (block.type === 'thinking' && typeof block.thinking === 'string' && !block.thinking.trim() && !block.redacted)
+    if (block.type === 'text' && typeof block.text === 'string' && !stripAcpTags(block.text).trim()) continue
+    if (
+      block.type === 'thinking' &&
+      typeof block.thinking === 'string' &&
+      !stripAcpTags(block.thinking).trim() &&
+      !block.redacted
+    )
       continue
     if (block.type === 'thinking') {
       flush()
@@ -321,9 +441,9 @@ export function messageUpdates(message: RecordedMessage, id: string, translation
         _meta: { pi: { block } },
       })
     } else if (block.type === 'toolCall' && typeof block.id === 'string') {
-      if (omitted?.has(block.id)) continue
-      flush()
       const name = jsonText(block.name ?? 'tool')
+      if (omitted?.has(block.id) || OMITTED_TOOLS.has(name)) continue
+      flush()
       updates.push({
         sessionUpdate: 'tool_call_update',
         toolCallId: block.id,
@@ -347,5 +467,15 @@ export function toolCallsOf(message: RecordedMessage): [string, unknown][] {
   if (message.role !== 'assistant') return []
   return message.content.flatMap((block) =>
     block.type === 'toolCall' && typeof block.id === 'string' ? [[block.id, block.arguments] as [string, unknown]] : [],
+  )
+}
+
+/** The ids of context-proxy meta-tool calls (`OMITTED_TOOLS`) made by an assistant message. */
+export function omittedToolCallsOf(message: RecordedMessage): string[] {
+  if (message.role !== 'assistant') return []
+  return message.content.flatMap((block) =>
+    block.type === 'toolCall' && typeof block.id === 'string' && OMITTED_TOOLS.has(jsonText(block.name ?? 'tool'))
+      ? [block.id]
+      : [],
   )
 }

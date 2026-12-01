@@ -66,14 +66,18 @@ import { liveFor, rememberStatus } from '../watch/watch.ts'
 import { settleRemote } from '../watch/rows.ts'
 import {
   absolutePath,
+  extractJeitoEditPaths,
   messageUpdates,
+  omittedToolCallsOf,
   type PriorFile,
   recordedMessage,
   toolCallsOf,
   type Translation,
   type Update,
 } from './content.ts'
+import { capturesEdits, type EditCapture, startCapture } from './edit-capture.ts'
 import { deliveryFailure, deliveryRetryDelay } from './delivery-policy.ts'
+import { redactUpdate } from './redact.ts'
 import {
   acknowledgedOutboxFiles,
   acknowledgedPrefix,
@@ -98,9 +102,13 @@ const LIVE_ACTIVITY_ORIGIN = {
 type LiveActivityKind = 'user_message' | 'agent_message' | 'agent_thought' | 'tool_call' | 'edit'
 /** A Fork & Restore or Discard the person started, so the two cannot both run at once. */
 let resolving = false
-/** The arguments of each recorded tool call and the file each write replaced, until its result is recorded. */
+/** The arguments of each recorded tool call and the file each write/edit replaced, until its result is recorded. */
 const toolInputs = new Map<string, unknown>()
 const priorFiles = new Map<string, PriorFile>()
+const priorMultiFiles = new Map<string, Map<string, PriorFile>>()
+const afterFiles = new Map<string, Map<string, string>>()
+/** Live Delta `thread capture` handles, keyed by toolCallId, while editing tools execute. */
+const activeCaptures = new Map<string, EditCapture>()
 /**
  * The last write or edit to each file whose result is not yet recorded. pi prepares a reply's calls
  * before running any and runs writes to one file in order, so a later write replaces what this one
@@ -163,8 +171,9 @@ export async function stageOutboxRecord<T extends { next: number; pending: Entry
   binding: T,
   body: RecordBody,
 ): Promise<T> {
+  const sanitized: RecordBody = { ...body, update: redactUpdate(body.update) }
   const sequence = binding.next
-  const line = JSON.stringify({ schemaVersion: 1, sequence, ...body }) + '\n'
+  const line = JSON.stringify({ schemaVersion: 1, sequence, ...sanitized }) + '\n'
   const files: string[] = []
   for (const chunk of outboxChunks(line, sequence)) {
     const path = join(outbox, folder, `${sequence}-${files.length}.json`)
@@ -177,12 +186,16 @@ export async function stageOutboxRecord<T extends { next: number; pending: Entry
   return binding
 }
 
-async function writeRecord(host: Host, binding: Binding, body: RecordBody): Promise<Binding> {
-  const next = await stageRecord(host, binding, body)
+function withRecordedEntryId(binding: Binding, entryId?: string): Binding {
+  if (!entryId || binding.recordedEntryIds?.includes(entryId)) return binding
+  return { ...binding, recordedEntryIds: [...(binding.recordedEntryIds ?? []), entryId] }
+}
+
+async function writeRecord(host: Host, binding: Binding, body: RecordBody, entryId?: string): Promise<Binding> {
+  const next = withRecordedEntryId(await stageRecord(host, binding, body), entryId)
   await save(host, next)
   return next
 }
-
 async function readRecord(entry: Entry): Promise<string> {
   const line = (await Promise.all(entry.files.map((path) => readText(path)))).join('')
   if ((await digest(line)) !== entry.digest)
@@ -685,7 +698,7 @@ async function recordCaptureFailure(host: Host, session: string, error: unknown)
   report(host, error)
 }
 
-async function persistUpdates(host: Host, session: string, updates: Update[], turnSequence?: number) {
+async function persistUpdates(host: Host, session: string, updates: Update[], turnSequence?: number, entryId?: string) {
   const unsaved = stateFor(session).unsaved
   try {
     await serial(async () => {
@@ -696,7 +709,7 @@ async function persistUpdates(host: Host, session: string, updates: Update[], tu
       let state = await load(host, session)
       for (const [index, update] of updates.entries()) {
         try {
-          state = await writeRecord(host, state, { update, turnSequence })
+          state = await writeRecord(host, state, { update, turnSequence }, entryId)
         } catch (error) {
           unsaved.push({ updates: updates.slice(index), turnSequence })
           throw error
@@ -885,18 +898,76 @@ export async function completeTurn(host: Host, stopReason: 'end_turn' | 'cancell
   }
 }
 
+/** Start Delta `thread capture` attribution for an editing tool call (`bash`, `edit`, `write`, `codemode`). */
+export function beginEditCapture(host: Host, toolCallId: string, toolName: string) {
+  if (!capturesEdits(toolName) || activeCaptures.has(toolCallId)) return
+  const session = host.session.id()
+  const runtime = stateFor(session)
+  const binding = runtime.binding
+  if (!binding?.snapshot || isPaused(runtime)) return
+  const reference = binding.child ? binding.child.reference : (binding.locator ?? binding.thread)
+  if (!reference) return
+  const capture = startCapture(host, session, { reference, externalId: binding.session, toolUseId: toolCallId })
+  if (capture) activeCaptures.set(toolCallId, capture)
+}
+
+/** Stop Delta `thread capture` attribution for a completed editing tool call. */
+export function stopEditCapture(toolCallId: string) {
+  const capture = activeCaptures.get(toolCallId)
+  if (!capture) return
+  activeCaptures.delete(toolCallId)
+  capture.stop()
+}
+
+/** Stop and clear all in-flight edit captures (e.g. on session shutdown). */
+export function clearEditCaptures() {
+  for (const capture of activeCaptures.values()) capture.stop()
+  activeCaptures.clear()
+}
+
 /**
- * Remember what a write call replaces, so its record carries the change as a patch, and which file an
- * edit call changes, so a write after it in the same reply does not take the file from before it.
+ * Remember what a write or jeito edit call replaces, so its record carries the change as a patch,
+ * and which file an edit call changes, so a write after it in the same reply does not take the file
+ * from before it.
  */
 export async function rememberPriorFile(host: Host, toolCallId: string, input: unknown, tool = 'write') {
-  const path = isJsonObject(input) && typeof input.path === 'string' ? input.path : undefined
-  if (!path) return
   const binding = stateFor(host.session.id()).binding
   if (!binding?.snapshot) return
-  const absolute = absolutePath(path, host.session.cwd())
+  const inputObj = isJsonObject(input) ? input : undefined
+  const effectiveCwd =
+    typeof inputObj?.cwd === 'string' && inputObj.cwd
+      ? absolutePath(inputObj.cwd, host.session.cwd())
+      : host.session.cwd()
+  const path = typeof inputObj?.path === 'string' ? inputObj.path : undefined
+  if (!path) {
+    if (tool !== 'edit') return
+    const rawPaths = extractJeitoEditPaths(input)
+    if (rawPaths.length === 0) return
+    const map = new Map<string, PriorFile>()
+    for (const rawPath of rawPaths) {
+      const absolute = absolutePath(rawPath, effectiveCwd)
+      pendingWrites.set(absolute, { call: toolCallId })
+      try {
+        if (!(await exists(absolute))) {
+          map.set(absolute, { existed: false })
+          continue
+        }
+        map.set(
+          absolute,
+          (await size(absolute)) <= PRIOR_FILE_LIMIT
+            ? { existed: true, text: await readText(absolute) }
+            : { existed: true },
+        )
+      } catch {
+        map.set(absolute, { existed: true })
+      }
+    }
+    if (map.size > 0) priorMultiFiles.set(toolCallId, map)
+    return
+  }
+  const absolute = absolutePath(path, effectiveCwd)
   const earlier = pendingWrites.get(absolute)
-  const content = isJsonObject(input) && typeof input.content === 'string' ? input.content : undefined
+  const content = typeof inputObj?.content === 'string' ? inputObj.content : undefined
   pendingWrites.set(absolute, { call: toolCallId, ...(tool === 'write' && content !== undefined ? { content } : {}) })
   if (tool !== 'write') return
   if (earlier) {
@@ -926,11 +997,43 @@ export async function rememberPriorFile(host: Host, toolCallId: string, input: u
   }
 }
 
+/** Snapshot post-edit file texts for a completed jeito edit call so `editDiff` can generate unified hunks. */
+async function captureAfterFiles(host: Host, toolCallId: string, input: unknown, details: unknown) {
+  const inputObj = isJsonObject(input) ? input : undefined
+  if (typeof inputObj?.path === 'string' && inputObj.path) return
+  const priorMap = priorMultiFiles.get(toolCallId)
+  if (!priorMap || priorMap.size === 0) return
+  const effectiveCwd =
+    typeof inputObj?.cwd === 'string' && inputObj.cwd
+      ? absolutePath(inputObj.cwd, host.session.cwd())
+      : host.session.cwd()
+  const detailFiles = isJsonObject(details) && Array.isArray(details.files) ? details.files : undefined
+  const paths = new Set<string>()
+  if (detailFiles) {
+    for (const item of detailFiles) {
+      if (isJsonObject(item) && typeof item.path === 'string' && item.path && !/[\r\n]/.test(item.path))
+        paths.add(absolutePath(item.path, effectiveCwd))
+    }
+  }
+  for (const key of priorMap.keys()) paths.add(key)
+  const map = new Map<string, string>()
+  for (const absolute of paths) {
+    try {
+      if ((await exists(absolute)) && (await size(absolute)) <= PRIOR_FILE_LIMIT)
+        map.set(absolute, await readText(absolute))
+    } catch {
+      /* best effort; diff falls back to path-only change */
+    }
+  }
+  if (map.size > 0) afterFiles.set(toolCallId, map)
+}
+
 /**
  * Forget what was kept for a call whose result is recorded. A write that failed left the file as it
  * found it, so a later write to the file replaced that instead.
  */
 function settleToolCall(toolCallId: string, failed: boolean) {
+  stopEditCapture(toolCallId)
   const prior = priorFiles.get(toolCallId)
   for (const [later, earlier] of writtenAfter)
     if (earlier === toolCallId) {
@@ -942,30 +1045,41 @@ function settleToolCall(toolCallId: string, failed: boolean) {
   for (const [path, pending] of pendingWrites) if (pending.call === toolCallId) pendingWrites.delete(path)
   toolInputs.delete(toolCallId)
   priorFiles.delete(toolCallId)
+  priorMultiFiles.delete(toolCallId)
+  afterFiles.delete(toolCallId)
 }
 
 /** The translation context for a binding's records. */
 export function translationFor(host: Host, binding: Binding | undefined): Translation {
+  const runtime = binding ? sessions.get(binding.session) : undefined
   return {
     root: boundDirectory(binding) ?? childFields(binding)?.root,
     cwd: host.session.cwd(),
+    ...(runtime?.omittedToolCalls.size ? { omitted: runtime.omittedToolCalls } : {}),
     inputs: toolInputs,
     priorFiles,
+    priorMultiFiles,
+    afterFiles,
     patch: unifiedPatch,
   }
 }
 
-/** How many of the session's committed messages recording has looked at; later ones are new. */
-let seenMessages = 0
 /** The recording of committed messages in progress, so each call records after the one before it. */
 let recording: Promise<void> = Promise.resolve()
+
+function hydrateRecordedEntryIds(runtime: SessionState) {
+  const persisted = runtime.binding?.recordedEntryIds
+  if (persisted) for (const id of persisted) runtime.recordedEntryIds.add(id)
+}
 
 /**
  * Leave what the session held when this runtime started to its earlier recording, or to the export a
  * share makes, and record only what pi commits from now on.
  */
 export function recordFromNow(host: Host) {
-  seenMessages = host.session.committed().length
+  const runtime = stateFor(host.session.id())
+  hydrateRecordedEntryIds(runtime)
+  for (const { id } of host.session.committed()) runtime.recordedEntryIds.add(id)
 }
 
 /**
@@ -985,8 +1099,8 @@ export function recordFromStart(
     const runtime = stateFor(session)
     const turnId = runtime.currentTurnId
     const committed = host.session.committed()
-    seenMessages = Math.max(seenMessages, committed.length)
-    const record = (id: string, message: AgentMessage) => recordMessage(host, message, `${session}:${id}`)
+    for (const { id } of committed) runtime.recordedEntryIds.add(id)
+    const record = (id: string, message: AgentMessage) => recordMessage(host, message, `${session}:${id}`, id)
     try {
       for (const { id, message } of turnId === undefined ? committed : committed.slice(0, runStart))
         await record(id, message)
@@ -1007,21 +1121,22 @@ export function recordFromStart(
 }
 
 /**
- * Record, in order, each message pi committed to the session since the last call. Pi commits a message
- * once every extension's `message_end` has run, so this records what the session keeps, as any
- * extension redacted or replaced it, and the shell commands the person ran, which have no `message_end`.
- * Resolves whether a reply was among them.
+ * Record, in order, each message pi committed to the active branch since the last call, tracked by
+ * entry ID rather than array length so context compaction never stalls recording or overwrites an
+ * earlier DeltaDB `messageId`. Resolves whether a reply was among them.
  */
 export function recordCommitted(host: Host): Promise<boolean> {
   const step = recording.then(async () => {
+    const session = host.session.id()
+    const runtime = stateFor(session)
+    hydrateRecordedEntryIds(runtime)
     const committed = host.session.committed()
-    const fresh = committed.slice(seenMessages)
-    // A session pi no longer reports never rewinds what was seen.
-    seenMessages = Math.max(seenMessages, committed.length)
+    const fresh = committed.filter(({ id }) => !runtime.recordedEntryIds.has(id))
+    for (const { id } of fresh) runtime.recordedEntryIds.add(id)
     for (const { id, message } of fresh)
       try {
         // Entry IDs are unique only within their session.
-        await recordMessage(host, message, `${host.session.id()}:${id}`)
+        await recordMessage(host, message, `${session}:${id}`, id)
       } catch (error) {
         host.ui.debug(`Recording a message failed: ${errorText(error)}`)
       }
@@ -1048,7 +1163,7 @@ export function turnStopReason(
 }
 
 /** A message pi finished is recorded under the turn it belongs to. */
-export async function recordMessage(host: Host, message: AgentMessage, id: string) {
+export async function recordMessage(host: Host, message: AgentMessage, id: string, entryId?: string) {
   const recorded = recordedMessage(message)
   if (!recorded) return
   const session = host.session.id()
@@ -1056,17 +1171,29 @@ export async function recordMessage(host: Host, message: AgentMessage, id: strin
   const runtime = stateFor(session)
   if (!runtime.binding?.snapshot) return
   for (const [toolCallId, input] of toolCallsOf(recorded)) toolInputs.set(toolCallId, input)
+  for (const omittedId of omittedToolCallsOf(recorded)) runtime.omittedToolCalls.add(omittedId)
+  if (recorded.role === 'toolResult' && !recorded.isError && recorded.toolName === 'edit')
+    await captureAfterFiles(host, recorded.toolCallId, toolInputs.get(recorded.toolCallId), recorded.details)
   const updates = messageUpdates(recorded, id, translationFor(host, runtime.binding))
     .map(liveActivity)
     .map((update) => childFields(runtime.binding)?.attribute(update, recorded) ?? update)
   const turnSequence = contentTurn(runtime)
+  if (updates.length === 0 && entryId) {
+    await serial(async () => {
+      const state = await load(host, session)
+      const next = withRecordedEntryId(state, entryId)
+      if (next !== state) await save(host, next)
+    }).catch((error: unknown) => {
+      host.ui.debug(`Could not persist recorded entry id: ${errorText(error)}`)
+    })
+  }
   for (const update of updates) {
     const tool =
       update.sessionUpdate === 'tool_call_update' && typeof update.toolCallId === 'string'
         ? update.toolCallId
         : undefined
     if (tool && !runtime.toolTurns.has(tool)) runtime.toolTurns.set(tool, turnSequence)
-    await persistUpdates(host, session, [update], tool ? runtime.toolTurns.get(tool) : turnSequence)
+    await persistUpdates(host, session, [update], tool ? runtime.toolTurns.get(tool) : turnSequence, entryId)
   }
   if (recorded.role === 'toolResult') settleToolCall(recorded.toolCallId, recorded.isError)
   if (recorded.role === 'toolResult') runtime.toolTurns.delete(recorded.toolCallId)

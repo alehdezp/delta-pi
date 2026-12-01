@@ -5,6 +5,8 @@
  * session that starts empty with that link, while the session that started it is still live,
  * records into a child thread under that one, its prompts attributed to the session that sent them.
  */
+import { join } from 'node:path'
+import { canonicalPathSync, gitCommonDirSync, readIfExistsSync, removeSync, writePrivateSync } from '../core/files.ts'
 import type { Host } from '../core/host.ts'
 import { isJsonObject, isNonEmptyString } from '../core/json.ts'
 import { isWithin, samePath } from '../core/paths.ts'
@@ -30,6 +32,9 @@ import { attachWorktree, mountCheckout } from '../sharing/checkout.ts'
 export const PARENT_ENV = 'DELTA_PI_PARENT'
 /** A subagent extension may name the child's thread; otherwise the child's first prompt names it. */
 export const NAME_ENV = 'DELTA_PI_SUBAGENT_NAME'
+/** Herdr subagent environment hints set by pi-herdr-agents when panes spawn via the herdr daemon. */
+export const HERDR_SUBAGENT_ID_ENV = 'PI_SUBAGENT_ID'
+export const HERDR_SUBAGENT_NAME_ENV = 'PI_SUBAGENT_NAME'
 const DEFAULT_NAME = 'Subagent'
 
 /**
@@ -43,12 +48,107 @@ export type ParentLink = {
   thread?: string
 }
 
+/** On-disk bridge record so Herdr subagent panes (whose daemon drops parent env) discover their live parent. */
+type ActiveParentRecord = ParentLink & {
+  pid: number
+  cwd: string
+  updatedAt: number
+}
+
 /** The value this runtime put in the environment, so it only ever withdraws its own. */
 let exported: string | undefined
+/** Active-parent bridge files written by this runtime, so withdrawParent removes only its own. */
+const exportedBridgeFiles = new Set<string>()
+let exportedSender: string | undefined
 
+function activeParentsDir(host: Host): string {
+  return join(host.dataDir, 'active-parents')
+}
+
+function bridgePathsFor(host: Host, cwd: string): string[] {
+  const dir = activeParentsDir(host)
+  const resolved = canonicalPathSync(cwd)
+  const paths = [join(dir, `${encodeURIComponent(resolved)}.json`)]
+  const common = gitCommonDirSync(resolved)
+  if (common) paths.push(join(dir, `git-common-${encodeURIComponent(common)}.json`))
+  return paths
+}
+
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
+function writeActiveParentBridge(host: Host, link: ParentLink) {
+  try {
+    const cwd = host.session.cwd()
+    if (!cwd) return
+    const record: ActiveParentRecord = {
+      sender: link.sender,
+      ...(link.thread ? { thread: link.thread } : {}),
+      pid: process.pid,
+      cwd: canonicalPathSync(cwd),
+      updatedAt: host.clock.now(),
+    }
+    const payload = JSON.stringify(record)
+    exportedSender = link.sender
+    for (const file of bridgePathsFor(host, cwd)) {
+      writePrivateSync(file, payload)
+      exportedBridgeFiles.add(file)
+    }
+  } catch {
+    /* active-parent bridge is best effort and never fails a session */
+  }
+}
+
+function clearActiveParentBridge() {
+  for (const file of exportedBridgeFiles) {
+    try {
+      const raw = readIfExistsSync(file)
+      if (!raw) continue
+      const parsed = JSON.parse(raw) as Partial<ActiveParentRecord>
+      if (parsed.pid === process.pid && (!exportedSender || parsed.sender === exportedSender)) removeSync(file)
+    } catch {
+      /* already removed or unreadable */
+    }
+  }
+  exportedBridgeFiles.clear()
+  exportedSender = undefined
+}
+
+/** Read a live active-parent bridge record for Herdr subagent panes in this cwd or git worktree family. */
+export function readActiveParentBridge(host: Host, session: string): ParentLink | undefined {
+  const cwd = host.session.cwd()
+  if (!cwd) return undefined
+  for (const file of bridgePathsFor(host, cwd)) {
+    const raw = readIfExistsSync(file)
+    if (!raw) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      continue
+    }
+    if (!isJsonObject(parsed) || !isNonEmptyString(parsed.sender) || typeof parsed.pid !== 'number') continue
+    if (parsed.thread !== undefined && !isNonEmptyString(parsed.thread)) continue
+    if (!isPidAlive(parsed.pid)) {
+      removeSync(file)
+      continue
+    }
+    if (parsed.sender === session) continue
+    return { sender: parsed.sender, ...(parsed.thread !== undefined ? { thread: parsed.thread } : {}) }
+  }
+  return undefined
+}
 /** Put `link` in the environment the programs this session starts inherit; whether it changed. */
 function exportLink(host: Host, link: ParentLink): boolean {
   const value = JSON.stringify(link)
+  writeActiveParentBridge(host, link)
   if (host.env.get(PARENT_ENV) === value) return false
   host.env.set(PARENT_ENV, value)
   exported = value
@@ -84,6 +184,7 @@ export function exportParent(host: Host, binding: Binding | undefined) {
 export function withdrawParent(host: Host) {
   if (exported !== undefined && host.env.get(PARENT_ENV) === exported) host.env.set(PARENT_ENV, undefined)
   exported = undefined
+  clearActiveParentBridge()
 }
 
 /** The link in the environment, when it is well formed. */
@@ -106,13 +207,15 @@ export type ChildParent = { link: ParentLink; parent: Binding }
 /**
  * The session that started this one, with its binding when it records, as long as it is live; or
  * `stale` when the link is left in an environment that outlived its session, as a long-running
- * worker's is.
+ * worker's is. When `DELTA_PI_PARENT` was dropped by a Herdr daemon pane (`PI_SUBAGENT_ID` set),
+ * falls back to the active-parent bridge file for this checkout or git worktree family.
  */
 export async function childLink(
   host: Host,
   session: string,
 ): Promise<{ link: ParentLink; parent?: Binding } | 'stale' | undefined> {
-  const link = parentLink(host.env.get(PARENT_ENV))
+  const fromEnv = parentLink(host.env.get(PARENT_ENV))
+  const link = fromEnv ?? (host.env.get(HERDR_SUBAGENT_ID_ENV) ? readActiveParentBridge(host, session) : undefined)
   if (!link || link.sender === session) return
   const parent = await storedBinding(host, key(link.sender))
   if (parent?.endedAt !== undefined) return 'stale'
@@ -121,7 +224,6 @@ export async function childLink(
   if (link.thread !== undefined && parent?.thread !== link.thread) return 'stale'
   return { link, ...(parent?.snapshot ? { parent } : {}) }
 }
-
 /** The session not recorded yet that started this one, which it records under once that one is. */
 let awaited: ParentLink | undefined
 
@@ -221,7 +323,7 @@ export async function beginChild(host: Host, session: string, { link, parent }: 
  * a subagent recorded part way through its run is named for the prompt it began with.
  */
 function childName(host: Host): { name: string; named?: true } {
-  const name = cleanTitle(host.env.get(NAME_ENV), 80)
+  const name = cleanTitle(host.env.get(NAME_ENV) ?? host.env.get(HERDR_SUBAGENT_NAME_ENV), 80)
   return name ? { name, named: true } : { name: firstPromptTitle(host) ?? DEFAULT_NAME }
 }
 

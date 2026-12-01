@@ -1,25 +1,54 @@
 import { expect, test } from 'vitest'
 import { DeltaCli } from '../src/cli/cli.ts'
 
+const CONTRACT_OK = JSON.stringify({ operation: 'contract', min: 8, max: 12 })
+
 test('existing executable is cached without running an installer', async () => {
   const calls: string[][] = []
   const run = async (argv: readonly string[]) => {
     calls.push([...argv])
-    return output('/development build/delta\n')
+    if (argv[0] === 'sh') return output('path /development build/delta\n')
+    if (argv[1] === '--json' && argv[2] === 'thread' && argv[3] === 'contract') return output(CONTRACT_OK)
+    return output('', 1)
   }
   const cli = new DeltaCli()
   expect(await cli.resolve(run, true)).toBe('/development build/delta')
   expect(await cli.resolve(run)).toBe('/development build/delta')
-  expect(calls).toHaveLength(1)
-  expect(calls[0]![2]).toContain('command -v delta')
+  expect(calls).toHaveLength(2)
+  expect(calls[0]![2]).toContain('/Applications/Delta.app/Contents/MacOS/delta')
   expect(calls[0]![2]).not.toContain('curl')
+  expect(calls[1]).toEqual(['/development build/delta', '--json', 'thread', 'contract'])
+})
+
+test('git-delta shadowing on PATH is skipped in favor of installed Delta.app CLI', async () => {
+  const calls: string[][] = []
+  const run = async (argv: readonly string[]) => {
+    calls.push([...argv])
+    if (argv[0] === 'sh')
+      return output('path /opt/homebrew/bin/delta\ninstalled /Applications/Delta.app/Contents/MacOS/delta\n')
+    if (argv[0] === '/opt/homebrew/bin/delta') return output('', 2, "error: unexpected argument '--json' found")
+    return output('', 1)
+  }
+  const cli = new DeltaCli()
+  expect(await cli.resolve(run)).toBe('/Applications/Delta.app/Contents/MacOS/delta')
+  expect(calls).toHaveLength(2)
+  expect(calls[1]).toEqual(['/opt/homebrew/bin/delta', '--json', 'thread', 'contract'])
+})
+
+test('missing CLI error names git-delta binaries passed over on PATH', async () => {
+  const run = async (argv: readonly string[]) => {
+    if (argv[0] === 'sh') return output('path /opt/homebrew/bin/delta\n')
+    return output('', 2, "error: unexpected argument '--json' found")
+  }
+  const cli = new DeltaCli()
+  await expect(cli.resolve(run, false)).rejects.toThrow('/opt/homebrew/bin/delta is another program named delta')
 })
 
 test('resume never installs, but explicit setup after missing discovery does', async () => {
   const calls: string[][] = []
   const run = async (argv: readonly string[]) => {
     calls.push([...argv])
-    return argv[2]!.includes('--non-interactive') ? output('/installed/delta\n') : output('', 3)
+    return argv[2]!.includes('--non-interactive') ? output('/installed/delta\n') : output('')
   }
   const cli = new DeltaCli()
   await expect(cli.resolve(run)).rejects.toThrow(Error)
@@ -39,7 +68,7 @@ test('concurrent setup shares installation and failure; later retry succeeds', a
     release = resolve
   })
   const run = async (argv: readonly string[]) => {
-    if (!argv[2]!.includes('--non-interactive')) return output('', 3)
+    if (!argv[2]!.includes('--non-interactive')) return output('')
     installations++
     await held
     return installations === 1 ? output('', 1, 'download failed') : output('/installed/delta\n')
@@ -60,7 +89,7 @@ test('discovery failures and malformed paths never authorize installation', asyn
   let calls = 0
   const run = async () => {
     calls++
-    return calls === 1 ? output('', 1, 'permission denied') : output('/delta\nunexpected output\n')
+    return calls === 1 ? output('', 1, 'permission denied') : output('installed relative/delta\n')
   }
   const cli = new DeltaCli()
   await expect(cli.resolve(run, true)).rejects.toThrow(Error)
@@ -74,7 +103,8 @@ test('Windows discovery selects the first native absolute path without a shell',
     const calls: string[][] = []
     const run = async (argv: readonly string[]) => {
       calls.push([...argv])
-      return output(`${path}\r\nC:\\other\\delta.exe\r\n`)
+      if (argv[0] === 'where.exe') return output(`${path}\r\nC:\\other\\delta.exe\r\n`)
+      return output(CONTRACT_OK)
     }
     const cli = new DeltaCli()
     const windows = {
@@ -84,7 +114,10 @@ test('Windows discovery selects the first native absolute path without a shell',
     }
     expect(await cli.resolve(run, true, undefined, windows)).toBe(path)
     expect(await cli.resolve(run, false, undefined, windows)).toBe(path)
-    expect(calls).toEqual([['where.exe', '$PATH:delta.exe']])
+    expect(calls).toEqual([
+      ['where.exe', '$PATH:delta.exe'],
+      [path, '--json', 'thread', 'contract'],
+    ])
   }
 })
 

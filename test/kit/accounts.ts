@@ -37,8 +37,8 @@ export function deltaAt(kit: Kit, options: { missing?: boolean; hold?: boolean }
       installed = true
       return result(`${SELECTED}\n`)
     }
-    // Discovery exits 3 when no Delta is installed.
-    return installed ? result(`${SELECTED}\n`) : result('', 3)
+    // Discovery prints `installed <path>` when present, or empty output (exit 0) when missing.
+    return installed ? result(`installed ${SELECTED}\n`) : result('', 0)
   })
   return cli
 }

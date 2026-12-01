@@ -24,6 +24,7 @@ import {
   stateFor,
   stillActive,
   storedBinding,
+  syncSessionEnv,
 } from '../core/session-state.ts'
 import { errorText } from '../core/text.ts'
 import { AccessRequiredError, requireAuthentication } from '../cli/auth.ts'
@@ -106,8 +107,9 @@ export async function activate(host: Host, session: string, isCurrent = () => tr
     }
     const runtime = stateFor(session)
     runtime.binding = binding
+    if (binding.recordedEntryIds) for (const id of binding.recordedEntryIds) runtime.recordedEntryIds.add(id)
+    syncSessionEnv(host, binding, runtime.collaboratorsActive)
     runtime.captureFailure ??= binding.captureFailure
-    // A session a join switched into finishes joining before its first prompt, which waits for it.
     const transition = binding.joinTransition
     if (transition) {
       runtime.joining ??= completeJoinTransition(host, session, transition, ownsActivation).finally(() => {
@@ -667,10 +669,14 @@ function notMemberRefusal(organization: string): ActivationRefusal {
  * refuses: an empty or unreadable list (Delta not running, memberships not loaded yet) lets
  * activation proceed, and `thread create` checks membership again.
  */
+/** Non-interactive sessions cap background org checks so `pi -p` and benchmark subagents never stall. */
+const HEADLESS_ORG_CHECK_TIMEOUT_MS = 3_000
+
 async function policyMisconfiguration(host: Host, organization: string): Promise<ActivationRefusal | undefined> {
   try {
     // Bounded like the contract check it runs beside, since new-session activity waits on both.
-    const organizations = await listOrganizations(host, CONTRACT_TIMEOUT_MS)
+    const timeout = host.session.interactive() ? CONTRACT_TIMEOUT_MS : HEADLESS_ORG_CHECK_TIMEOUT_MS
+    const organizations = await listOrganizations(host, timeout)
     if (organizations.length && !organizations.some((known) => known.id === organization))
       return notMemberRefusal(organization)
   } catch (error) {

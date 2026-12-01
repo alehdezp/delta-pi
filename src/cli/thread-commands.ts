@@ -533,13 +533,14 @@ const EXTENSION_CONTRACT_MIN = 8
  * The newest recording-output contract version this extension speaks. A capability added by a later
  * version is gated on the session's negotiated version (`contractVersion`) until the minimum reaches it.
  */
-const EXTENSION_CONTRACT_MAX = 8
+const EXTENSION_CONTRACT_MAX = 11
 /**
  * The first contract that records subagents: `thread create --parent` creates a subagent's own child
  * thread, and a prompt names the conversation that sent it in `_meta.delta.sender`.
  */
 export const CHILD_CONTRACT_VERSION = 7
-
+/** The first contract that attributes tool edits through `thread capture start` and `stop`. */
+export const CAPTURE_CONTRACT_VERSION = 11
 /** The range of recording-output contract versions a CLI build speaks. */
 export type ThreadContract = { operation: 'contract'; min: number; max: number }
 

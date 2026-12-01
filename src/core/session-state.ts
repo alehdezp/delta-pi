@@ -75,6 +75,8 @@ export type Binding = {
   child?: ChildOf
   /** The Delta threads this session ran as subagents (`src/subagents/thread-runs.ts`), by thread ID. */
   threadRuns?: string[]
+  /** Pi session entry IDs already seen/recorded, persisted so compaction never stalls or overwrites messages. */
+  recordedEntryIds?: string[]
 }
 
 /** Where a subagent session's thread hangs: its parent's thread, and who sends its prompts. */
@@ -214,8 +216,49 @@ export type SessionState = {
    * Discard, and prompts keep retrying delivery until the person resolves it or an append succeeds.
    */
   refusedOffline?: boolean
+  /** Entry IDs already seen or recorded in this session so compaction/resume never re-emits or stalls. */
+  recordedEntryIds: Set<string>
+  /** Tool call IDs of omitted context-proxy meta-tools (`compress`, etc.) in this runtime. */
+  omittedToolCalls: Set<string>
+  /** Whether remote collaborators are currently present in the watched thread. */
+  collaboratorsActive: boolean
 }
 export const sessions = new Map<string, SessionState>()
+
+/** Exported environment variables signaling Delta thread binding and multiplayer strict-hash mode. */
+export const CURRENT_THREAD_ENV = 'DELTA_CURRENT_THREAD_ID'
+export const STRICT_EXTERNAL_HASH_ENV = 'JEITO_STRICT_EXTERNAL_HASH'
+/** Values this runtime wrote to the environment, so shutdown only clears its own exports. */
+let exportedThreadId: string | undefined
+let exportedStrictHash: string | undefined
+
+export function syncSessionEnv(host: Host, binding: Binding | undefined, collaboratorsActive: boolean) {
+  const thread = binding?.thread
+  if (thread) {
+    if (host.env.get(CURRENT_THREAD_ENV) !== thread) host.env.set(CURRENT_THREAD_ENV, thread)
+    exportedThreadId = thread
+  } else if (exportedThreadId !== undefined) {
+    if (host.env.get(CURRENT_THREAD_ENV) === exportedThreadId) host.env.set(CURRENT_THREAD_ENV, undefined)
+    exportedThreadId = undefined
+  }
+  const strict = collaboratorsActive || !!binding?.joined || (binding?.mounts?.length ?? 0) > 0
+  if (strict) {
+    if (host.env.get(STRICT_EXTERNAL_HASH_ENV) !== '1') host.env.set(STRICT_EXTERNAL_HASH_ENV, '1')
+    exportedStrictHash = '1'
+  } else if (exportedStrictHash !== undefined) {
+    if (host.env.get(STRICT_EXTERNAL_HASH_ENV) === exportedStrictHash) host.env.set(STRICT_EXTERNAL_HASH_ENV, undefined)
+    exportedStrictHash = undefined
+  }
+}
+
+export function withdrawSessionEnv(host: Host) {
+  if (exportedThreadId !== undefined && host.env.get(CURRENT_THREAD_ENV) === exportedThreadId)
+    host.env.set(CURRENT_THREAD_ENV, undefined)
+  exportedThreadId = undefined
+  if (exportedStrictHash !== undefined && host.env.get(STRICT_EXTERNAL_HASH_ENV) === exportedStrictHash)
+    host.env.set(STRICT_EXTERNAL_HASH_ENV, undefined)
+  exportedStrictHash = undefined
+}
 
 export function stateFor(session: string): SessionState {
   let state = sessions.get(session)
@@ -232,6 +275,9 @@ export function stateFor(session: string): SessionState {
       nativeTurns: new Map(),
       aborting: new Set(),
       lostTurns: new Set(),
+      recordedEntryIds: new Set(),
+      omittedToolCalls: new Set(),
+      collaboratorsActive: false,
     }
     sessions.set(session, state)
   }
@@ -291,7 +337,12 @@ export async function save(host: Host, value: Binding, isCurrent = () => true) {
   await host.store.set(key(value.session), value)
   // A session already ended must not be recreated by a late write.
   const state = sessions.get(value.session)
-  if (state && isCurrent()) state.binding = value
+  if (state && isCurrent()) {
+    state.binding = value
+    if (value.recordedEntryIds) for (const id of value.recordedEntryIds) state.recordedEntryIds.add(id)
+    if (!activation.session || activation.session === value.session)
+      syncSessionEnv(host, value, state.collaboratorsActive)
+  }
 }
 
 /**
@@ -365,6 +416,8 @@ export function resetRuntime(runtime: SessionState) {
   runtime.nativeTurns.clear()
   runtime.toolTurns.clear()
   runtime.lostTurns.clear()
+  runtime.omittedToolCalls.clear()
+  runtime.collaboratorsActive = false
   runtime.retryTimer?.cancel()
   runtime.retryTimer = undefined
   runtime.uploadRefresh?.cancel()

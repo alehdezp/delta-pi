@@ -153,18 +153,19 @@ export function missingCli(kit: Kit) {
     isStdoutTruncated: false,
     isStderrTruncated: false,
   })
-  const found = () => answer(`${join(FAKE_BIN, 'delta')}\n`, 0)
+  const discovered = () => answer(`installed ${join(FAKE_BIN, 'delta')}\n`, 0)
+  const installed = () => answer(`${join(FAKE_BIN, 'delta')}\n`, 0)
   kit.programs.set('sh', async (argv, init) => {
     const script = argv[2] ?? ''
-    if (!script.includes('command -v delta')) return undefined
-    const install = script.includes('--non-interactive')
+    if (!script.includes('Delta.app/Contents/MacOS/delta')) return undefined
+    const install = script.includes('install.sh')
     // The update check discovers on a private, short budget, and never installs.
-    if (!install && init.timeoutMs === 5_000) return cli.missing ? answer('', 3) : found()
+    if (!install && init.timeoutMs === 5_000) return cli.missing ? answer('', 0) : discovered()
     cli.setups.push(install ? 'install' : 'discover')
-    if (!install) return cli.missing ? answer('', 3) : found()
+    if (!install) return cli.missing ? answer('', 0) : discovered()
     await cli.install
     cli.missing = false
-    return found()
+    return installed()
   })
   return cli
 }

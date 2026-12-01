@@ -8,6 +8,7 @@ import { load, report, save, serial, stateFor } from '../core/session-state.ts'
 import { cutsSurrogatePair } from '../core/text.ts'
 import { conversationText } from '../watch/conversation.ts'
 import { drain, stageRecord } from './delivery.ts'
+import { stripAcpTags } from './redact.ts'
 
 /** A thread title keeps at most this much. */
 export const TITLE_LIMIT = 200
@@ -16,7 +17,7 @@ const PROMPT_TITLE_LIMIT = 80
 
 /** One line of at most `limit` characters, or undefined when nothing is left. */
 export function cleanTitle(title: string | undefined, limit = TITLE_LIMIT): string | undefined {
-  const line = conversationText(title ?? '')
+  const line = conversationText(stripAcpTags(title ?? ''))
     .replace(/\s+/g, ' ')
     .trim()
   if (!line) return

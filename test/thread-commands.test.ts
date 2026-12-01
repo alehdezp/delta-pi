@@ -676,10 +676,11 @@ describe('recording contract', () => {
 
   test('records only against a CLI whose range covers the current contract', () => {
     const at = (min: number, max: number) => ({ operation: 'contract' as const, min, max })
-    for (const range of [at(8, 8), at(7, 8), at(8, 9)]) expect(contractRefusal(range)).toBeUndefined()
+    for (const range of [at(8, 8), at(7, 8), at(8, 12), at(11, 12)]) expect(contractRefusal(range)).toBeUndefined()
     for (const range of [at(1, 7), undefined]) expect(contractRefusal(range)).toContain('Update Delta')
-    expect(contractRefusal(at(9, 10))).toContain('Update the Delta extension')
-    expect(contractVersion(at(8, 9))).toBe(8)
+    expect(contractRefusal(at(12, 13))).toContain('Update the Delta extension')
+    expect(contractVersion(at(8, 12))).toBe(11)
+    expect(contractVersion(at(8, 9))).toBe(9)
   })
 })
 
